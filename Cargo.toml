@@ -1,0 +1,31 @@
+[package]
+name = "batchprint"
+version = "0.1.0"
+edition = "2021"
+description = "Windows 批量打印小工具：多选/文件夹添加、拖动排序、PDF 页面范围、份数、打印机选择、进度与错误日志"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
+lopdf = "0.34"
+serde = { version = "1", features = ["derive"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_Graphics_Printing",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Memory",
+    "Win32_System_Com",
+] }
+egui = "0.29"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+
+[package.metadata.notes]
+ui = "egui 0.29"
