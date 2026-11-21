@@ -64,6 +64,8 @@ pub struct PrintFile {
     pub kind: FileKind,
     pub pages: Option<u32>,
     pub range_text: String,
+    /// 页面范围编辑模式：false=下拉预设，true=手动输入
+    pub range_custom: bool,
     pub copies: u32,
     pub status: Status,
     pub note: String,
@@ -87,6 +89,7 @@ impl PrintFile {
             kind,
             pages,
             range_text: String::new(),
+            range_custom: false,
             copies: 1,
             status: Status::Pending,
             note: String::new(),

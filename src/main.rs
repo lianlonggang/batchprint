@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod history;
 mod job;
 mod model;
 mod pdf;
@@ -8,13 +9,32 @@ mod shell;
 mod ui;
 
 use eframe::egui;
+use std::sync::OnceLock;
+
+const EMBEDDED_ICON: &[u8] = include_bytes!("../assets/icon.png");
+static APP_ICON: OnceLock<egui::IconData> = OnceLock::new();
+
+fn load_app_icon() -> egui::IconData {
+    APP_ICON
+        .get_or_init(|| {
+            let img = image::load_from_memory(EMBEDDED_ICON).expect("内嵌图标解析失败");
+            let rgba = img.to_rgba8();
+            egui::IconData {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            }
+        })
+        .clone()
+}
 
 fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("批量打印")
             .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([800.0, 540.0]),
+            .with_min_inner_size([800.0, 540.0])
+            .with_icon(load_app_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

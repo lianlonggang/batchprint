@@ -6,7 +6,8 @@ description = "Windows 批量打印小工具：多选/文件夹添加、拖动�
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+egui_extras = "0.29"
 rfd = "0.15"
 lopdf = "0.34"
 serde = { version = "1", features = ["derive"] }
@@ -16,10 +17,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_Graphics_Printing",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Memory",
     "Win32_System_Com",
 ] }
 egui = "0.29"
+serde_json = "1"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = "z"
