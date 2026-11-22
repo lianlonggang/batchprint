@@ -87,12 +87,13 @@ mod imp {
     /// 在资源管理器中打开文件所在文件夹并选中该文件
     pub fn reveal_in_explorer(file: &Path) {
         let verb = to_wide("open");
+        let exe = to_wide("explorer.exe");
         let target = to_wide(&format!("/select,\"{}\"", file.to_string_lossy()));
         let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         sei.fMask = SEE_MASK_NOASYNC;
         sei.lpVerb = verb.as_ptr();
-        sei.lpFile = to_wide("explorer.exe").as_ptr();
+        sei.lpFile = exe.as_ptr();
         sei.lpParameters = target.as_ptr();
         sei.nShow = 5; // SW_SHOW
         unsafe {

@@ -1,2 +1,5 @@
 /target
 .xwin-cache/
+.openidea/
+src/ui.rs.bak
+icon_src_*.svg

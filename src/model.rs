@@ -32,16 +32,15 @@ impl FileKind {
         }
     }
 
-    /// (badge 字母, 徽章颜色)
-    pub fn badge(self) -> (&'static str, egui::Color32) {
-        use egui::Color32;
+    /// 徽章字母（gpui 版颜色由 ui 层按 kind 决定）
+    pub fn badge(self) -> &'static str {
         match self {
-            FileKind::Pdf => ("P", Color32::from_rgb(197, 33, 24)),
-            FileKind::Word => ("W", Color32::from_rgb(43, 87, 154)),
-            FileKind::Excel => ("X", Color32::from_rgb(33, 115, 70)),
-            FileKind::Ppt => ("P", Color32::from_rgb(210, 71, 38)),
-            FileKind::Ofd => ("O", Color32::from_rgb(124, 58, 237)),
-            FileKind::Other => ("T", Color32::from_gray(120)),
+            FileKind::Pdf => "P",
+            FileKind::Word => "W",
+            FileKind::Excel => "X",
+            FileKind::Ppt => "P",
+            FileKind::Ofd => "O",
+            FileKind::Other => "T",
         }
     }
 }

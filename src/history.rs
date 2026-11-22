@@ -45,8 +45,13 @@ pub fn load() -> Vec<HistoryEntry> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-/// 保存历史（尽力而为，失败不打断界面）。
+/// 保存历史（尽力而为，失败不打断界面）。超出 MAX_ENTRIES 丢弃最旧的。
 pub fn save(entries: &[HistoryEntry]) {
+    let entries: &[HistoryEntry] = if entries.len() > MAX_ENTRIES {
+        &entries[entries.len() - MAX_ENTRIES..]
+    } else {
+        entries
+    };
     let path = data_file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

@@ -6,46 +6,51 @@ mod model;
 mod pdf;
 mod printer;
 mod shell;
+mod theme;
 mod ui;
 
-use eframe::egui;
+use gpui_kit::{App, AppContext as _, WindowOptions, px, size};
 use std::sync::OnceLock;
 
 const EMBEDDED_ICON: &[u8] = include_bytes!("../assets/icon.png");
-static APP_ICON: OnceLock<egui::IconData> = OnceLock::new();
+static APP_ICON: OnceLock<image::RgbaImage> = OnceLock::new();
 
-fn load_app_icon() -> egui::IconData {
+/// 解码内嵌图标，失败时返回 None（仅影响窗口图标，不阻断启动）。
+fn load_app_icon() -> Option<image::RgbaImage> {
     APP_ICON
         .get_or_init(|| {
-            let img = image::load_from_memory(EMBEDDED_ICON).expect("内嵌图标解析失败");
-            let rgba = img.to_rgba8();
-            egui::IconData {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-            }
+            image::load_from_memory(EMBEDDED_ICON)
+                .expect("内嵌图标解析失败")
+                .to_rgba8()
         })
         .clone()
+        .into()
 }
 
 fn main() {
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("批量打印")
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([800.0, 540.0])
-            .with_icon(load_app_icon()),
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "批量打印",
-        native_options,
-        Box::new(|cc| {
-            ui::install_fonts(&cc.egui_ctx);
-            // macOS 上开发时无 CJK 系统字体路径也无需报错，Windows 上会加载微软雅黑
-            Ok(Box::new(ui::BatchPrintApp::default()))
-        }),
-    )
-    .expect("启动失败");
+    let icon = load_app_icon();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            crate::theme::install_fonts(cx);
+
+            let mut options = WindowOptions {
+                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                    origin: gpui_kit::point(px(120.), px(80.)),
+                    size: size(px(1080.), px(720.)),
+                })),
+                window_min_size: Some(size(px(880.), px(560.))),
+                ..gpui_kit::component::TitleBar::window_options()
+            };
+            options.titlebar.as_mut().map(|t| t.title = Some("批量打印".into()));
+            if let Some(icon) = icon {
+                options.icon = Some(std::sync::Arc::new(icon));
+            }
+
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| ui::BatchPrintApp::new_in(window, cx))
+            })
+            .expect("failed to open window");
+        });
 }
