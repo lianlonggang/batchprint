@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod history;
+mod imgprint;
 mod job;
 mod model;
 mod pdf;

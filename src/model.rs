@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
-pub const SUPPORTED_EXTS: [&str; 10] = [
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "ofd", "wps",
+pub const SUPPORTED_EXTS: [&str; 18] = [
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "ofd", "wps", "jpg", "jpeg", "png",
+    "bmp", "gif", "webp", "tif", "tiff",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,7 @@ pub enum FileKind {
     Excel,
     Ppt,
     Ofd,
+    Image,
     Other,
 }
 
@@ -28,6 +30,7 @@ impl FileKind {
             "xls" | "xlsx" => FileKind::Excel,
             "ppt" | "pptx" => FileKind::Ppt,
             "ofd" => FileKind::Ofd,
+            "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" => FileKind::Image,
             _ => FileKind::Other,
         }
     }
@@ -40,6 +43,7 @@ impl FileKind {
             FileKind::Excel => "X",
             FileKind::Ppt => "P",
             FileKind::Ofd => "O",
+            FileKind::Image => "I",
             FileKind::Other => "T",
         }
     }
@@ -73,10 +77,11 @@ pub struct PrintFile {
 impl PrintFile {
     pub fn new(path: PathBuf) -> Self {
         let kind = FileKind::from_path(&path);
-        let pages = if kind == FileKind::Pdf {
-            crate::pdf::page_count(&path)
-        } else {
-            None
+        let pages = match kind {
+            FileKind::Pdf => crate::pdf::page_count(&path),
+            // 图片固定单页，供总页数/耗纸统计
+            FileKind::Image => Some(1),
+            _ => None,
         };
         Self {
             checked: true,

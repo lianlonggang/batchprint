@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::model::Status;
-use crate::{pdf, printer, shell};
+use crate::{imgprint, pdf, printer, shell};
 
 #[derive(Clone, Debug)]
 pub struct PrintSpec {
@@ -14,6 +14,8 @@ pub struct PrintSpec {
     /// 保留的 0 起始页号列表（仅 PDF 生效）
     pub keep_pages: Option<Vec<u32>>,
     pub copies: u32,
+    /// 图片文件：走 GDI 直打，不依赖系统文件关联
+    pub is_image: bool,
 }
 
 pub enum UiMsg {
@@ -60,6 +62,12 @@ pub fn spawn(specs: Vec<PrintSpec>, printer: String, cancel: Arc<AtomicBool>, tx
 }
 
 fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sender<UiMsg>) {
+    // 图片：GDI 直打（多份合并为同一文档多页）
+    if spec.is_image {
+        print_image(spec, printer, cancel, tx);
+        return;
+    }
+
     let mut temp_path: Option<PathBuf> = None;
 
     // PDF 页面范围拆分
@@ -168,6 +176,70 @@ enum WaitResult {
     Done,
     Timeout,
     Cancelled,
+}
+
+/// 图片直打：一次提交全部份数（同一文档多页），再按队列监控等待完成。
+fn print_image(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sender<UiMsg>) {
+    if cancel.load(Ordering::Relaxed) {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Cancelled,
+            note: String::new(),
+        })
+        .ok();
+        return;
+    }
+    let copies = spec.copies.max(1);
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Printing,
+        note: format!("图片直打中，共 {copies} 份…"),
+    })
+    .ok();
+    if let Err(e) = imgprint::print_image_to(&spec.path, printer, &spec.doc_name, copies) {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Failed(e),
+            note: String::new(),
+        })
+        .ok();
+        return;
+    }
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Submitted,
+        note: format!("共 {copies} 份已提交"),
+    })
+    .ok();
+    match wait_job(printer, &spec.doc_name, cancel) {
+        WaitResult::Done => tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Submitted,
+            note: "图片打印完成".to_string(),
+        })
+        .ok(),
+        WaitResult::Timeout => tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Submitted,
+            note: "已提交（未捕获到队列任务，按已送达处理）".to_string(),
+        })
+        .ok(),
+        WaitResult::Cancelled => {
+            tx.send(UiMsg::Status {
+                idx: spec.idx,
+                status: Status::Cancelled,
+                note: String::new(),
+            })
+            .ok();
+            return;
+        }
+    };
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Done,
+        note: String::new(),
+    })
+    .ok();
 }
 
 /// 轮询打印队列，直到该文档的队列任务消失（打印完成）或超时。

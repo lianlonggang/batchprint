@@ -46,6 +46,7 @@ pub fn kind_color(kind: &str) -> gpui_kit::Hsla {
         "Excel" => hsl(0x217346),
         "PPT" => hsl(0xD24726),
         "OFD" => hsl(0x7C3AED),
+        "图片" => hsl(0x0EA5E9),
         _ => hsl(0x787878),
     }
 }

@@ -269,6 +269,7 @@ impl TableDelegate for FileTableDelegate {
                     FileKind::Excel => 0x217346,
                     FileKind::Ppt => 0xD24726,
                     FileKind::Ofd => 0x7C3AED,
+                    FileKind::Image => 0x0EA5E9,
                     FileKind::Other => 0x787878,
                 };
                 h_flex()
@@ -775,6 +776,7 @@ impl BatchPrintApp {
                         doc_name: f.name.clone(),
                         keep_pages: keep,
                         copies: f.copies.max(1),
+                        is_image: crate::imgprint::is_image(&f.path),
                     },
                 });
             }
@@ -821,6 +823,7 @@ impl BatchPrintApp {
                 FileKind::Excel => "Excel",
                 FileKind::Ppt => "PPT",
                 FileKind::Ofd => "OFD",
+                FileKind::Image => "图片",
                 FileKind::Other => "其他",
             };
             let page_range = if spec.keep_pages.is_some() {
@@ -1072,7 +1075,7 @@ impl BatchPrintApp {
                         .primary()
                         .label("添加文件")
                         .icon(IconName::Plus)
-                        .tooltip("支持多选：PDF / Word / Excel / PPT / TXT / OFD")
+                        .tooltip("支持多选：PDF / Word / Excel / PPT / TXT / OFD / 图片")
                         .disabled(self.printing)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_files(cx);
@@ -1140,7 +1143,12 @@ impl BatchPrintApp {
                 "可打印文档",
                 &[
                     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "ofd", "wps",
+                    "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff",
                 ],
+            )
+            .add_filter(
+                "图片文件",
+                &["jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff"],
             )
             .pick_files();
         if let Some(paths) = paths {
