@@ -3,3 +3,10 @@
 .openidea/
 src/ui.rs.bak
 icon_src_*.svg
+
+# 系统与开发杂物
+.DS_Store
+Thumbs.db
+.claude/
+build_err.txt
+TASK_HERDR.md
