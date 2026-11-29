@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -25,14 +26,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::{FluentBuilder as _, ParentElement as _};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, DragMoveEvent, Entity, IntoElement, InteractiveElement as _,
-    Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div,
-    px, white,
+    AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, Entity, Image, IntoElement,
+    InteractiveElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, Window, div, img, px, white,
 };
 
 use crate::history::{self, HistoryEntry};
 use crate::job::{self, PrintSpec, UiMsg};
 use crate::model::{FileKind, PrintFile, Status};
+use crate::preview;
 use crate::printer;
 use crate::shell;
 use crate::theme::{self, ACCENT, DANGER};
@@ -183,9 +185,9 @@ pub(crate) struct FileTableDelegate {
 
 impl FileTableDelegate {
     /// 文件名列宽度：视口宽度减去其余固定列（勾选 44 + 页数 72 + 范围 150 +
-    /// 份数 72 + 状态 92 + 操作 128 ≈ 558），最少 200。
+    /// 份数 72 + 状态 92 + 操作 148 ≈ 578），最少 200。
     fn name_width(&self) -> Pixels {
-        px((self.viewport_w - 558.0).clamp(200.0, 1200.0))
+        px((self.viewport_w - 578.0).clamp(200.0, 1200.0))
     }
 }
 
@@ -219,7 +221,7 @@ impl TableDelegate for FileTableDelegate {
                 .width(px(92.0))
                 .resizable(false),
             COL_ACTIONS => Column::new("actions", "操作")
-                .width(px(128.0))
+                .width(px(148.0))
                 .resizable(false),
             _ => Column::new("empty", "").width(px(10.0)),
         }
@@ -404,6 +406,22 @@ impl TableDelegate for FileTableDelegate {
                     .h_full()
                     .items_center()
                     .gap_1()
+                    .child(
+                        Button::new(("preview", row_ix))
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Eye)
+                            .tooltip("打印预览")
+                            .on_click({
+                                let app = app.clone();
+                                move |_, _, cx: &mut App| {
+                                    app.update(cx, |a, cx| {
+                                        a.preview_target = Some(row_ix);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
                     .child(
                         Button::new(("up", row_ix))
                             .ghost()
@@ -601,6 +619,8 @@ pub struct BatchPrintApp {
     pub hist_confirm_target: Option<usize>,
     pub hist_confirm_clear: bool,
     pub range_edit_target: Option<usize>,
+    /// 打印预览请求（文件下标）
+    pub preview_target: Option<usize>,
     /// 自定义范围输入框状态（打开弹窗前创建，避免重建丢失编辑内容）
     pub range_input: Option<Entity<InputState>>,
     // 本批次 文件下标 -> 历史下标 映射
@@ -690,6 +710,7 @@ impl BatchPrintApp {
             row_drag_over: None,
             hist_pending_delete: None,
             page_confirm: None,
+            preview_target: None,
             hist_confirm_target: None,
             hist_confirm_clear: false,
             range_edit_target: None,
@@ -1583,6 +1604,263 @@ impl BatchPrintApp {
                         });
                         true
                     })
+                    .on_cancel(|_, _, _| true)
+            });
+        }
+
+        // 打印预览弹窗：图片=纸张模拟真实预览；PDF=页格图示范围；其余=打印信息卡
+        if let Some(idx) = self.preview_target.take() {
+            let Some(f) = self.files.get(idx) else {
+                return;
+            };
+            let name = f.name.clone();
+            let kind = f.kind;
+            let pages = f.pages;
+            let range_text = f.range_text.trim().to_string();
+            let copies = f.copies.max(1);
+            let printer_name = self.selected_printer(cx).unwrap_or_default();
+            let paper = preview::paper_of(&printer_name);
+
+            // 图片：原始字节交给 gpui 解码渲染（其内部同样应用 EXIF 方向），
+            // 尺寸仅读文件头并换算 EXIF 方向，与打印布局一致
+            let (img_src, img_dims) = if kind == FileKind::Image {
+                let src = preview::gpui_image_format(&f.path).and_then(|fmt| {
+                    std::fs::read(&f.path).ok().map(|bytes| {
+                        Arc::new(Image {
+                            format: fmt,
+                            bytes,
+                            id: preview::image_id(&f.path),
+                        })
+                    })
+                });
+                (src, preview::image_dims(&f.path))
+            } else {
+                (None, None)
+            };
+
+            // PDF：当前范围对应的保留页（0 起始）
+            let kept: Option<Vec<u32>> = if kind == FileKind::Pdf && !range_text.is_empty() {
+                pages.and_then(|t| crate::pdf::parse_ranges(&range_text, t))
+            } else {
+                None
+            };
+
+            let kind_label = match kind {
+                FileKind::Pdf => "PDF",
+                FileKind::Word => "Word",
+                FileKind::Excel => "Excel",
+                FileKind::Ppt => "PPT",
+                FileKind::Ofd => "OFD",
+                FileKind::Image => "图片",
+                FileKind::Other => "其他",
+            };
+            let range_label = if kind == FileKind::Pdf {
+                if range_text.is_empty() {
+                    "全部".to_string()
+                } else if kept.is_none() {
+                    format!("{range_text}（无效，打印时会弹窗确认）")
+                } else {
+                    range_text.clone()
+                }
+            } else {
+                "整份打印".to_string()
+            };
+            let how_label = if kind == FileKind::Image {
+                "内置 GDI 直打（无需关联程序）"
+            } else {
+                "系统关联程序（printto）"
+            };
+
+            window.open_dialog(cx, move |dialog, _, _| {
+                // 外层构建闭包是 Fn（每次渲染都会调用），先克隆一份再交给内层
+                let name = name.clone();
+                let range_label = range_label.clone();
+                let printer_name = printer_name.clone();
+                let paper_label = paper.label.clone();
+                let (paper_w, paper_h) = (paper.w_mm, paper.h_mm);
+                let img_src = img_src.clone();
+                let kept = kept.clone();
+                dialog
+                    .title("打印预览")
+                    .max_w(px(560.))
+                    .content(move |content, _, cx| {
+                        let border = cx.theme().border;
+                        let muted = cx.theme().muted_foreground;
+
+                        // 信息行
+                        let info = |label: &str, value: String| -> Div {
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div().w(px(76.)).flex_shrink_0().child(
+                                        Label::new(label).text_color(muted).text_sm(),
+                                    ),
+                                )
+                                .child(Label::new(value).text_sm())
+                        };
+                        let info_card = v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(info("类型", kind_label.to_string()))
+                            .child(
+                                info("页数", pages.map(|p| format!("{p} 页")).unwrap_or("未知".into())),
+                            )
+                            .child(info("页面范围", range_label.clone()))
+                            .child(info("份数", format!("×{copies}")))
+                            .child(info("纸张", paper_label.clone()))
+                            .child(
+                                info(
+                                    "打印机",
+                                    if printer_name.is_empty() {
+                                        "未选择".to_string()
+                                    } else {
+                                        printer_name.clone()
+                                    },
+                                ),
+                            )
+                            .child(info("打印方式", how_label.to_string()))
+                            .into_any_element();
+
+                        let mut items: Vec<AnyElement> = vec![info_card];
+
+                        match kind {
+                            FileKind::Image => {
+                                // 纸张模拟：260px 宽页框，等比换算高度；内边距示意可打印边距
+                                const PAGE_W: f32 = 260.0;
+                                const MARGIN: f32 = 12.0;
+                                let page_h = (PAGE_W as f64 * paper_h / paper_w) as f32;
+                                let inner_w = PAGE_W - MARGIN * 2.0;
+                                let inner_h = page_h - MARGIN * 2.0;
+                                // 与 GDI 直打同款：等比缩放居中（允许放大铺满）
+                                let (disp_w, disp_h) = match img_dims {
+                                    Some((iw, ih)) if iw > 0 && ih > 0 => {
+                                        let s = (inner_w / iw as f32).min(inner_h / ih as f32);
+                                        ((iw as f32 * s).round(), (ih as f32 * s).round())
+                                    }
+                                    _ => (0.0, 0.0),
+                                };
+                                items.push(
+                                    div()
+                                        .w(px(PAGE_W))
+                                        .h(px(page_h))
+                                        .bg(white())
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(border)
+                                        .shadow_md()
+                                        .p(px(MARGIN))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .child(match (&img_src, disp_w > 0.0) {
+                                            (Some(src), true) => img(src.clone())
+                                                .w(px(disp_w))
+                                                .h(px(disp_h))
+                                                .with_fallback(|| {
+                                                    Label::new("图片加载失败").into_any_element()
+                                                })
+                                                .into_any_element(),
+                                            _ => Label::new("无法加载图片（文件缺失或损坏）")
+                                                .text_color(muted)
+                                                .into_any_element(),
+                                        })
+                                        .into_any_element(),
+                                );
+                                items.push(
+                                    Label::new("内置 GDI 直打 · EXIF 方向已应用 · 等比缩放居中整页")
+                                        .text_color(muted)
+                                        .text_xs()
+                                        .into_any_element(),
+                                );
+                            }
+                            FileKind::Pdf => {
+                                // 页格图示：高亮=将打印，灰=跳过
+                                if let Some(total) = pages {
+                                    let kept_set: Option<HashSet<u32>> =
+                                        kept.as_ref().map(|v| v.iter().copied().collect());
+                                    let show = total.min(120);
+                                    let mut grid = div().w_full().flex().flex_wrap().gap_1();
+                                    for p in 1..=show {
+                                        let printed = kept_set
+                                            .as_ref()
+                                            .map(|s| s.contains(&(p - 1)))
+                                            .unwrap_or(true);
+                                        let mut tile = div()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Label::new(p.to_string()).text_xs(),
+                                            );
+                                        tile = if printed {
+                                            tile
+                                                .bg(theme::hsl(ACCENT))
+                                                .border_color(theme::hsl(ACCENT))
+                                                .text_color(white())
+                                        } else {
+                                            tile
+                                                .border_color(border)
+                                                .text_color(muted)
+                                        };
+                                        grid = grid.child(tile);
+                                    }
+                                    items.push(grid.into_any_element());
+                                    items.push(
+                                        Label::new(if kept_set.is_some() {
+                                            format!(
+                                                "深色 = 将打印，浅色 = 跳过{}",
+                                                if total > 120 {
+                                                    format!("（共 {total} 页，仅显示前 120 页）")
+                                                } else {
+                                                    String::new()
+                                                }
+                                            )
+                                        } else {
+                                            format!("共 {total} 页全部打印")
+                                        })
+                                        .text_color(muted)
+                                        .text_xs()
+                                        .into_any_element(),
+                                    );
+                                }
+                            }
+                            _ => {
+                                items.push(
+                                    div()
+                                        .w_full()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(border)
+                                        .p_3()
+                                        .child(
+                                            Label::new(
+                                                "该类型由系统关联程序打印（如 WPS / Office），无法预览页面内容。请确保双击该文件能正常打开。",
+                                            )
+                                            .text_color(muted)
+                                            .text_sm(),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+
+                        content
+                            .child(
+                                DialogHeader::new()
+                                    .child(DialogTitle::new().child(format!("「{name}」"))),
+                            )
+                            .child(v_flex().w_full().gap_3().children(items))
+                    })
+                    .footer(
+                        DialogFooter::new()
+                            .child(DialogClose::new().trigger(|b| b.label("关闭"))),
+                    )
                     .on_cancel(|_, _, _| true)
             });
         }

@@ -4,6 +4,7 @@ mod history;
 mod imgprint;
 mod job;
 mod model;
+mod preview;
 mod pdf;
 mod printer;
 mod shell;
