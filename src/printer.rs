@@ -129,6 +129,19 @@ mod imp {
         }
     }
 
+    /// 临时切换系统默认打印机（print 动词兜底用；打印完调用方应恢复）
+    pub fn set_default_printer(name: &str) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Graphics::Printing::SetDefaultPrinterW;
+        unsafe {
+            let name_w = to_wide(name);
+            if SetDefaultPrinterW(name_w.as_ptr()) == 0 {
+                return Err(format!("SetDefaultPrinterW 失败 (GetLastError={})", GetLastError()));
+            }
+            Ok(())
+        }
+    }
+
     #[derive(Clone, Debug)]
     pub struct SpoolJob {
         pub id: u32,
@@ -223,6 +236,10 @@ mod imp {
 
     pub fn default_printer() -> Option<String> {
         None
+    }
+
+    pub fn set_default_printer(_name: &str) -> Result<(), String> {
+        Err("仅支持 Windows".to_string())
     }
 
     pub fn list_jobs(_printer: &str) -> Vec<SpoolJob> {

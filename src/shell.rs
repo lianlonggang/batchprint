@@ -13,14 +13,14 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 用指定打印机打印文件（printto 动词，依赖系统关联程序，如 WPS/Office）。
+    /// 执行指定动词。Err(hInstApp) 表示 ShellExecuteEx 失败。
     /// 必须在工作线程调用（COM STA）。
-    pub fn print_to(file: &Path, printer: &str) -> Result<(), String> {
+    fn exec_verb(file: &Path, verb: &str, params: Option<&str>) -> Result<(), isize> {
         unsafe {
             CoInitializeEx(std::ptr::null_mut(), 0x2 /* COINIT_APARTMENTTHREADED */);
-            let verb = to_wide("printto");
+            let verb_w = to_wide(verb);
             let file_w = to_wide(&file.to_string_lossy());
-            let param = to_wide(&format!("\"{}\"", printer));
+            let param_w = params.map(to_wide);
             let dir_w = to_wide(
                 file.parent()
                     .map(|p| p.to_string_lossy())
@@ -30,22 +30,48 @@ mod imp {
             let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
             sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
             sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-            sei.lpVerb = verb.as_ptr();
+            sei.lpVerb = verb_w.as_ptr();
             sei.lpFile = file_w.as_ptr();
-            sei.lpParameters = param.as_ptr();
+            sei.lpParameters = match &param_w {
+                Some(p) => p.as_ptr(),
+                None => std::ptr::null(),
+            };
             sei.lpDirectory = dir_w.as_ptr();
             sei.nShow = SW_SHOWMINNOACTIVE;
             if ShellExecuteExW(&mut sei) == 0 {
-                let h = sei.hInstApp as isize;
-                let why = match h {
-                    2 => "文件关联缺失（未安装可打开此类型的程序）",
-                    31 => "没有对应类型的打印关联",
-                    _ => "系统拒绝执行打印",
-                };
-                return Err(format!("{why} (hInstApp={h})"));
+                Err(sei.hInstApp as isize)
+            } else {
+                Ok(())
             }
-            Ok(())
         }
+    }
+
+    /// ShellExecuteEx 错误码 → 用户可读文案
+    pub fn exec_err_text(h: isize) -> String {
+        let why = match h {
+            2 => "文件关联缺失（未安装可打开此类型的程序）",
+            27 => "文件关联不完整（关联程序未注册打印动作）",
+            31 => "没有对应类型的打印关联",
+            _ => "系统拒绝执行打印",
+        };
+        format!("{why} (hInstApp={h})")
+    }
+
+    /// 未注册打印动作类错误（可用「print 动作 + 临时默认打印机」兜底重试）
+    pub fn is_no_assoc(h: isize) -> bool {
+        h == 27 || h == 31
+    }
+
+    /// 用指定打印机打印文件（printto 动词，依赖系统关联程序，如 WPS/Office）。
+    /// Err 携带 hInstApp 错误码，文案用 exec_err_text。
+    pub fn print_to(file: &Path, printer: &str) -> Result<(), isize> {
+        exec_verb(file, "printto", Some(&format!("\"{}\"", printer)))
+    }
+
+    /// 用 print 动词打印到「系统默认打印机」。
+    /// 调用方负责先把目标打印机临时设为默认（配合 printer::set_default_printer）。
+    pub fn print_verb(file: &Path) -> Result<(), isize> {
+        exec_verb(file, "print", None)
     }
 
     pub fn init_com() {
@@ -107,8 +133,20 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    pub fn print_to(_file: &Path, _printer: &str) -> Result<(), String> {
-        Err("仅支持 Windows：此平台没有 winspool 打印接口".to_string())
+    pub fn print_to(_file: &Path, _printer: &str) -> Result<(), isize> {
+        Err(-1)
+    }
+
+    pub fn print_verb(_file: &Path) -> Result<(), isize> {
+        Err(-1)
+    }
+
+    pub fn exec_err_text(_h: isize) -> String {
+        "仅支持 Windows：此平台没有 winspool 打印接口".to_string()
+    }
+
+    pub fn is_no_assoc(_h: isize) -> bool {
+        false
     }
 
     pub fn init_com() {}

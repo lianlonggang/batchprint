@@ -95,6 +95,19 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
     };
 
     let mut ok = true;
+    // printto 未注册时的兜底状态：临时切换系统默认打印机 + print 动作
+    let mut default_switched = false;
+    let mut prev_default: Option<String> = None;
+    // 退出前恢复默认打印机
+    macro_rules! restore_default {
+        () => {
+            if default_switched {
+                if let Some(prev) = &prev_default {
+                    let _ = printer::set_default_printer(prev);
+                }
+            }
+        };
+    }
     for copy in 1..=spec.copies.max(1) {
         if cancel.load(Ordering::Relaxed) {
             tx.send(UiMsg::Status {
@@ -113,17 +126,56 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         })
         .ok();
 
-        let submitted = shell::print_to(&print_path, printer);
-        if let Err(e) = submitted {
+        // 先试 printto（直接指定打印机）；未注册打印动作时兜底：
+        // 临时把所选打印机设为系统默认 → print 动词 → 打完恢复默认
+        let mut err_text: Option<String> = None;
+        let mut used_fallback = false;
+        let mut find_secs = 25u64;
+        match shell::print_to(&print_path, printer) {
+            Ok(()) => {}
+            Err(h) if shell::is_no_assoc(h) => {
+                tx.send(UiMsg::Status {
+                    idx: spec.idx,
+                    status: Status::Printing,
+                    note: "未注册 printto 动作，临时切换默认打印机改用 print 动作…".to_string(),
+                })
+                .ok();
+                prev_default = printer::default_printer();
+                match printer::set_default_printer(printer) {
+                    Ok(()) => {
+                        default_switched = true;
+                        // 关联程序冷启动较慢，放宽队列捕获超时
+                        find_secs = 60;
+                        match shell::print_verb(&print_path) {
+                            Ok(()) => used_fallback = true,
+                            Err(h2) => {
+                                err_text = Some(if shell::is_no_assoc(h2) {
+                                    "该文件类型未注册任何打印动作（printto/print）。\
+                                     请安装 WPS 或 Microsoft Office，或将此类型的默认打开方式设置为 Word/WPS 后重试"
+                                        .to_string()
+                                } else {
+                                    shell::exec_err_text(h2)
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => err_text = Some(format!("切换默认打印机失败: {e}")),
+                }
+            }
+            Err(h) => err_text = Some(shell::exec_err_text(h)),
+        }
+        if let Some(e) = err_text {
             tx.send(UiMsg::Status {
                 idx: spec.idx,
-                status: Status::Failed(format!("{e}")),
+                status: Status::Failed(e),
                 note: format!("第 {copy} 份"),
             })
             .ok();
+            restore_default!();
             ok = false;
             break;
         }
+        let _ = used_fallback;
 
         tx.send(UiMsg::Status {
             idx: spec.idx,
@@ -133,7 +185,7 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         .ok();
 
         // 等待该份打印完成（监控打印队列）
-        let wait = wait_job(printer, &spec.doc_name, cancel);
+        let wait = wait_job(printer, &spec.doc_name, cancel, find_secs);
         match wait {
             WaitResult::Done => tx.send(UiMsg::Status {
                 idx: spec.idx,
@@ -159,6 +211,7 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
             }
         };
     }
+    restore_default!();
     if ok {
         tx.send(UiMsg::Status {
             idx: spec.idx,
@@ -211,7 +264,7 @@ fn print_image(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &S
         note: format!("共 {copies} 份已提交"),
     })
     .ok();
-    match wait_job(printer, &spec.doc_name, cancel) {
+    match wait_job(printer, &spec.doc_name, cancel, 25) {
         WaitResult::Done => tx.send(UiMsg::Status {
             idx: spec.idx,
             status: Status::Submitted,
@@ -243,9 +296,10 @@ fn print_image(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &S
 }
 
 /// 轮询打印队列，直到该文档的队列任务消失（打印完成）或超时。
-fn wait_job(printer: &str, doc_name: &str, cancel: &Arc<AtomicBool>) -> WaitResult {
+/// find_secs = 等待队列任务「首次出现」的超时（兜底路径下关联程序冷启动慢，需要放宽）。
+fn wait_job(printer: &str, doc_name: &str, cancel: &Arc<AtomicBool>, find_secs: u64) -> WaitResult {
     let mut job_id: Option<u32> = None;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(find_secs);
     while job_id.is_none() {
         if cancel.load(Ordering::Relaxed) {
             return WaitResult::Cancelled;

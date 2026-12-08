@@ -150,7 +150,8 @@ all / 留空   → 全部页
 <details>
 <summary><b>打印 docx / xlsx / pptx 失败，提示「文件关联缺失」？</b></summary>
 
-这类文件交给系统关联程序打印。请先确认本机装了 WPS 或 Microsoft Office，并且双击该文件能正常打开。装好后回到 batchprint 点「刷新」重新打印即可。
+这类文件交给系统关联程序打印。batchprint 会先尝试 `printto` 动词（直接指定打印机）；如果系统没注册该动作，会**自动降级**：临时把所选打印机切成系统默认打印机，改用 `print` 动词打印，完成后自动恢复原来的默认打印机。
+如果两条路都失败，说明本机既没有 WPS 也没有 Microsoft Office 注册打印动作——请安装其一，或将该类型的默认打开方式设置为 Word/WPS 后重试。
 </details>
 
 <details>
