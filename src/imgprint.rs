@@ -12,6 +12,14 @@ pub fn is_image(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 一页待打印的 RGBA8 位图（顶行在前）
+#[derive(Clone)]
+pub struct PageBitmap {
+    pub rgba: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// Windows：GDI 直打实现。
 #[cfg(windows)]
 mod imp {
@@ -25,7 +33,7 @@ mod imp {
     };
     use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 
-    use super::IMAGE_EXTS;
+    use super::{PageBitmap, IMAGE_EXTS};
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -67,7 +75,35 @@ mod imp {
         doc_name: &str,
         copies: u32,
     ) -> Result<(), String> {
-        let (rgba, w, h) = decode_rgba(path)?;
+        let path = path.to_path_buf();
+        let mut cache: Option<PageBitmap> = None;
+        let mut render = move |_page: u32| -> Result<PageBitmap, String> {
+            match cache {
+                Some(ref b) => Ok(b.clone()),
+                None => {
+                    let (rgba, w, h) = decode_rgba(&path)?;
+                    let b = PageBitmap { rgba, w, h };
+                    cache = Some(b.clone());
+                    Ok(b)
+                }
+            }
+        };
+        print_doc(printer, doc_name, copies, 1, &mut render)
+    }
+
+    /// 通用 GDI 文档打印：render_page 提供第 i 页的 RGBA 位图（0 起始），
+    /// 整份重复 copies 次（每份从第 0 页开始）。逐页渲染、打印后即释放，内存峰值仅一页。
+    /// 必须在工作线程调用。
+    pub fn print_doc(
+        printer: &str,
+        doc_name: &str,
+        copies: u32,
+        page_count: u32,
+        render_page: &mut dyn FnMut(u32) -> Result<PageBitmap, String>,
+    ) -> Result<(), String> {
+        if page_count == 0 {
+            return Err("没有可打印的页面".into());
+        }
         let printer_w = to_wide(printer);
         unsafe {
             let hdc = CreateDCW(
@@ -79,7 +115,7 @@ mod imp {
             if hdc.is_null() {
                 return Err(format!("无法连接打印机「{printer}」"));
             }
-            let result = print_with_dc(hdc, &rgba, w as i32, h as i32, doc_name, copies);
+            let result = print_with_dc(hdc, doc_name, copies, page_count, render_page);
             DeleteDC(hdc);
             result
         }
@@ -87,11 +123,10 @@ mod imp {
 
     unsafe fn print_with_dc(
         hdc: windows_sys::Win32::Graphics::Gdi::HDC,
-        rgba: &[u8],
-        w: i32,
-        h: i32,
         doc_name: &str,
         copies: u32,
+        page_count: u32,
+        render_page: &mut dyn FnMut(u32) -> Result<PageBitmap, String>,
     ) -> Result<(), String> {
         // 可打印区域（设备像素，已扣除硬件边距）
         let page_w = GetDeviceCaps(hdc, HORZRES as i32);
@@ -99,28 +134,6 @@ mod imp {
         if page_w <= 0 || page_h <= 0 {
             return Err("打印机可打印区域无效".into());
         }
-        // 等比缩放至整页并居中
-        let scale = (page_w as f64 / w as f64).min(page_h as f64 / h as f64);
-        let dw = ((w as f64 * scale).round() as i32).clamp(1, page_w);
-        let dh = ((h as f64 * scale).round() as i32).clamp(1, page_h);
-        let x = (page_w - dw) / 2;
-        let y = (page_h - dh) / 2;
-
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // 负值 = 顶行在前的 DIB（image crate 行序）
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: 0, // BI_RGB
-            biSizeImage: (w as u32) * (h as u32) * 4,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-
         let doc_w = to_wide(doc_name);
         let mut di: DOCINFOW = std::mem::zeroed();
         di.cbSize = std::mem::size_of::<DOCINFOW>() as i32;
@@ -131,36 +144,72 @@ mod imp {
         }
         let copies = copies.max(1);
         for _ in 0..copies {
-            if StartPage(hdc) <= 0 {
-                EndDoc(hdc);
-                return Err("开始打印页失败".into());
-            }
-            // HALFTONE 抖动对照片质量更好；按文档要求需随后重置画刷原点
-            SetStretchBltMode(hdc, HALFTONE);
-            SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
-            let drawn = StretchDIBits(
-                hdc,
-                x,
-                y,
-                dw,
-                dh,
-                0,
-                0,
-                w,
-                h,
-                rgba.as_ptr() as *const std::ffi::c_void,
-                &bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-            if drawn == GDI_ERROR || drawn <= 0 {
-                EndPage(hdc);
-                EndDoc(hdc);
-                return Err("向打印机输出图像失败".into());
-            }
-            if EndPage(hdc) <= 0 {
-                EndDoc(hdc);
-                return Err("结束打印页失败".into());
+            for page in 0..page_count {
+                let bmp = match render_page(page) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        EndDoc(hdc);
+                        return Err(e);
+                    }
+                };
+                if bmp.w == 0 || bmp.h == 0 {
+                    EndDoc(hdc);
+                    return Err("页面渲染结果尺寸无效".into());
+                }
+                let (w, h) = (bmp.w as i32, bmp.h as i32);
+                // 等比缩放至整页并居中
+                let scale = (page_w as f64 / w as f64).min(page_h as f64 / h as f64);
+                let dw = ((w as f64 * scale).round() as i32).clamp(1, page_w);
+                let dh = ((h as f64 * scale).round() as i32).clamp(1, page_h);
+                let x = (page_w - dw) / 2;
+                let y = (page_h - dh) / 2;
+
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // 负值 = 顶行在前的 DIB（image crate 行序）
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0, // BI_RGB
+                    biSizeImage: (w as u32) * (h as u32) * 4,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                };
+
+                if StartPage(hdc) <= 0 {
+                    EndDoc(hdc);
+                    return Err("开始打印页失败".into());
+                }
+                // HALFTONE 抖动对照片质量更好；按文档要求需随后重置画刷原点
+                SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+                let drawn = StretchDIBits(
+                    hdc,
+                    x,
+                    y,
+                    dw,
+                    dh,
+                    0,
+                    0,
+                    w,
+                    h,
+                    bmp.rgba.as_ptr() as *const std::ffi::c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                if drawn == GDI_ERROR || drawn <= 0 {
+                    EndPage(hdc);
+                    EndDoc(hdc);
+                    return Err("向打印机输出图像失败".into());
+                }
+                if EndPage(hdc) <= 0 {
+                    EndDoc(hdc);
+                    return Err("结束打印页失败".into());
+                }
             }
         }
         if EndDoc(hdc) <= 0 {

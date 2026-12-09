@@ -26,9 +26,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::{FluentBuilder as _, ParentElement as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, Entity, Image, IntoElement,
-    InteractiveElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, StyledImage as _, Window, div, img, px, white,
+    AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, Entity, ExternalPaths, Image,
+    IntoElement, InteractiveElement as _, Pixels, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, px, white,
 };
 
 use crate::history::{self, HistoryEntry};
@@ -752,6 +752,38 @@ impl BatchPrintApp {
         }
     }
 
+    /// 外部文件拖放：清空现有列表，替换为拖入的文件/文件夹（递归展开目录）。
+    /// 打印中忽略拖放。与「添加文件/文件夹」按钮同一套支持类型过滤。
+    fn handle_drop_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.printing {
+            self.log.push((
+                "打印进行中，已忽略拖入的文件".to_string(),
+                LogKind::Info,
+            ));
+            cx.notify();
+            return;
+        }
+        let mut collected: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            collect_drop_path(&p, &mut collected, 0);
+        }
+        collected.sort();
+        collected.dedup();
+        if collected.is_empty() {
+            self.log
+                .push(("拖入的内容中没有支持的文档格式".to_string(), LogKind::Info));
+            cx.notify();
+            return;
+        }
+        let count = collected.len();
+        self.files.clear();
+        self.add_paths(collected);
+        self.view = View::Files;
+        self.log
+            .push((format!("已清空列表，拖入 {count} 个文件"), LogKind::Info));
+        cx.notify();
+    }
+
     fn selected_printer(&self, cx: &App) -> Option<String> {
         self.printer_select
             .read(cx)
@@ -798,6 +830,7 @@ impl BatchPrintApp {
                         keep_pages: keep,
                         copies: f.copies.max(1),
                         is_image: crate::imgprint::is_image(&f.path),
+                        is_pdf: f.kind == FileKind::Pdf,
                     },
                 });
             }
@@ -1036,6 +1069,10 @@ impl Render for BatchPrintApp {
                     cx.notify();
                 }
             }))
+            // 外部文件拖放：清空列表后加入拖入的文件（目录递归展开）
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.handle_drop_paths(paths.paths().to_vec(), cx);
+            }))
             .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
             .child(match self.view {
@@ -1212,7 +1249,7 @@ impl BatchPrintApp {
                 )
                 .child(Label::new("还没有文件").text_2xl())
                 .child(
-                    Label::new("点击左上角「添加文件」或「添加文件夹」，支持多选")
+                    Label::new("点击「添加文件/文件夹」，或直接从资源管理器拖文件到这里（拖入即替换当前列表）")
                         .text_color(cx.theme().muted_foreground),
                 )
                 .into_any_element();
@@ -1665,10 +1702,10 @@ impl BatchPrintApp {
             } else {
                 "整份打印".to_string()
             };
-            let how_label = if kind == FileKind::Image {
-                "内置 GDI 直打（无需关联程序）"
-            } else {
-                "系统关联程序（printto）"
+            let how_label = match kind {
+                FileKind::Image => "内置 GDI 直打（无需关联程序）",
+                FileKind::Pdf => "内置渲染直打（无需 WPS/Office）",
+                _ => "系统关联程序（printto）",
             };
 
             window.open_dialog(cx, move |dialog, _, _| {
@@ -2039,5 +2076,21 @@ impl BatchPrintApp {
                     })
             });
         }
+    }
+}
+
+/// 递归收集拖入路径中的支持文档：文件按类型过滤，目录展开到最深 8 层（防符号链接循环）。
+fn collect_drop_path(p: &std::path::Path, out: &mut Vec<PathBuf>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    if p.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                collect_drop_path(&e.path(), out, depth + 1);
+            }
+        }
+    } else if PrintFile::is_supported(p) {
+        out.push(p.to_path_buf());
     }
 }

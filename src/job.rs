@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::model::Status;
-use crate::{imgprint, pdf, printer, shell};
+use crate::{imgprint, pdfprint, printer, shell};
 
 #[derive(Clone, Debug)]
 pub struct PrintSpec {
@@ -16,6 +16,8 @@ pub struct PrintSpec {
     pub copies: u32,
     /// 图片文件：走 GDI 直打，不依赖系统文件关联
     pub is_image: bool,
+    /// PDF 文件：走内置 WinRT 渲染直打，不依赖 WPS/Office
+    pub is_pdf: bool,
 }
 
 pub enum UiMsg {
@@ -67,33 +69,17 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         print_image(spec, printer, cancel, tx);
         return;
     }
+    // PDF：内置 WinRT 渲染直打，不依赖 WPS/Office 关联程序
+    if spec.is_pdf {
+        print_pdf(spec, printer, cancel, tx);
+        return;
+    }
+    // 其余类型（Word/Excel/PPT/OFD/TXT 等）：依赖系统关联程序 printto
+    print_associated(spec, printer, cancel, tx);
+}
 
-    let mut temp_path: Option<PathBuf> = None;
-
-    // PDF 页面范围拆分
-    let print_path: PathBuf = match spec.keep_pages.clone() {
-        Some(keep) if spec.path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false) => {
-            let tmp = std::env::temp_dir()
-                .join(format!("batchprint-{}-{}.pdf", std::process::id(), spec.idx));
-            match pdf::extract_pages(&spec.path, &keep, &tmp) {
-                Ok(()) => {
-                    temp_path = Some(tmp.clone());
-                    tmp
-                }
-                Err(e) => {
-                    tx.send(UiMsg::Status {
-                        idx: spec.idx,
-                        status: Status::Failed(format!("页面范围: {e}")),
-                        note: String::new(),
-                    })
-                    .ok();
-                    return;
-                }
-            }
-        }
-        _ => spec.path.clone(),
-    };
-
+/// 非图片非 PDF 文档：系统关联程序（WPS/Office 等）printto 提交。
+fn print_associated(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sender<UiMsg>) {
     let mut ok = true;
     // printto 未注册时的兜底状态：临时切换系统默认打印机 + print 动作
     let mut default_switched = false;
@@ -131,7 +117,7 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         let mut err_text: Option<String> = None;
         let mut used_fallback = false;
         let mut find_secs = 25u64;
-        match shell::print_to(&print_path, printer) {
+        match shell::print_to(&spec.path, printer) {
             Ok(()) => {}
             Err(h) if shell::is_no_assoc(h) => {
                 tx.send(UiMsg::Status {
@@ -146,12 +132,13 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
                         default_switched = true;
                         // 关联程序冷启动较慢，放宽队列捕获超时
                         find_secs = 60;
-                        match shell::print_verb(&print_path) {
+                        match shell::print_verb(&spec.path) {
                             Ok(()) => used_fallback = true,
                             Err(h2) => {
                                 err_text = Some(if shell::is_no_assoc(h2) {
                                     "该文件类型未注册任何打印动作（printto/print）。\
-                                     请安装 WPS 或 Microsoft Office，或将此类型的默认打开方式设置为 Word/WPS 后重试"
+                                     Office/OFD 等文档需要系统已安装 WPS 或 Microsoft Office；\
+                                     PDF 与图片已内置直打，无需任何关联程序"
                                         .to_string()
                                 } else {
                                     shell::exec_err_text(h2)
@@ -220,9 +207,81 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         })
         .ok();
     }
-    if let Some(t) = temp_path {
-        std::fs::remove_file(&t).ok();
+}
+
+/// PDF 内置渲染直打：一次提交全部份数（多页文档），再按队列监控等待完成。
+fn print_pdf(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sender<UiMsg>) {
+    if cancel.load(Ordering::Relaxed) {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Cancelled,
+            note: String::new(),
+        })
+        .ok();
+        return;
     }
+    let copies = spec.copies.max(1);
+    let range_note = spec
+        .keep_pages
+        .as_ref()
+        .map(|k| format!("，打印 {} 页", k.len()))
+        .unwrap_or_default();
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Printing,
+        note: format!("内置渲染直打中，共 {copies} 份{range_note}…"),
+    })
+    .ok();
+    if let Err(e) = pdfprint::print_pdf_to(
+        &spec.path,
+        printer,
+        &spec.doc_name,
+        spec.keep_pages.clone(),
+        copies,
+    ) {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Failed(e),
+            note: String::new(),
+        })
+        .ok();
+        return;
+    }
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Submitted,
+        note: format!("共 {copies} 份已提交"),
+    })
+    .ok();
+    match wait_job(printer, &spec.doc_name, cancel, 25) {
+        WaitResult::Done => tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Submitted,
+            note: "PDF 打印完成".to_string(),
+        })
+        .ok(),
+        WaitResult::Timeout => tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Submitted,
+            note: "已提交（未捕获到队列任务，按已送达处理）".to_string(),
+        })
+        .ok(),
+        WaitResult::Cancelled => {
+            tx.send(UiMsg::Status {
+                idx: spec.idx,
+                status: Status::Cancelled,
+                note: String::new(),
+            })
+            .ok();
+            return;
+        }
+    };
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Done,
+        note: String::new(),
+    })
+    .ok();
 }
 
 enum WaitResult {
