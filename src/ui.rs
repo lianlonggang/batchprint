@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -592,10 +591,23 @@ impl TableDelegate for FileTableDelegate {
 // 主应用
 // ---------------------------------------------------------------------------
 
+/// PDF 预览弹窗的渲染结果（首屏页面真实渲染）
+#[derive(Clone)]
+pub struct PreviewPdf {
+    pub idx: usize,
+    pub page_count: u32,
+    pub image: Option<Arc<Image>>,
+    pub disp_w: f32,
+    pub disp_h: f32,
+    pub error: Option<String>,
+}
+
 pub struct BatchPrintApp {
     pub files: Vec<PrintFile>,
     pub printers: Vec<printer::PrinterInfo>,
     pub printing: bool,
+    /// PDF 真实预览渲染结果（后台线程渲染完成后更新）
+    pub preview_pdf: Option<PreviewPdf>,
     pub progress: (usize, usize),
     pub rx: mpsc::Receiver<UiMsg>,
     pub tx: mpsc::Sender<UiMsg>,
@@ -711,6 +723,7 @@ impl BatchPrintApp {
             hist_pending_delete: None,
             page_confirm: None,
             preview_target: None,
+            preview_pdf: None,
             hist_confirm_target: None,
             hist_confirm_clear: false,
             range_edit_target: None,
@@ -1682,6 +1695,54 @@ impl BatchPrintApp {
                 None
             };
 
+            // PDF：后台线程真实渲染「首屏页」（页面范围时渲染保留首页）为 PNG，
+            // 完成后经 preview_pdf 更新，弹窗实时显示。
+            if kind == FileKind::Pdf {
+                let path = f.path.clone();
+                let render_idx = kept
+                    .as_ref()
+                    .and_then(|k| k.first().copied())
+                    .unwrap_or(0);
+                let img_id = preview::image_id(&path)
+                    ^ ((render_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let pdf_path = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::pdfprint::render_page_png(&pdf_path, render_idx, 700)
+                        })
+                        .await;
+                    this.update(cx, |a, cx| {
+                        a.preview_pdf = Some(match result {
+                            Ok((total, w, h, bytes)) => PreviewPdf {
+                                idx,
+                                page_count: total,
+                                image: Some(Arc::new(Image {
+                                    format: gpui_kit::ImageFormat::Png,
+                                    bytes,
+                                    id: img_id,
+                                })),
+                                disp_w: w as f32,
+                                disp_h: h as f32,
+                                error: None,
+                            },
+                            Err(e) => PreviewPdf {
+                                idx,
+                                page_count: 0,
+                                image: None,
+                                disp_w: 0.0,
+                                disp_h: 0.0,
+                                error: Some(e),
+                            },
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+
             let kind_label = match kind {
                 FileKind::Pdf => "PDF",
                 FileKind::Word => "Word",
@@ -1707,6 +1768,13 @@ impl BatchPrintApp {
                 FileKind::Pdf => "内置渲染直打（无需 WPS/Office）",
                 _ => "系统关联程序（printto）",
             };
+            // PDF 渲染结果（首次打开时可能尚未完成，闭包每帧重建会自动更新）
+            let preview_pdf = self.preview_pdf.clone();
+            // 页数兜底：渲染管线返回的总页数优先（lopdf 解析失败时也能显示真实页数）
+            let pages_shown = match (&preview_pdf, pages) {
+                (Some(p), _) if kind == FileKind::Pdf && p.page_count > 0 => Some(p.page_count),
+                _ => pages,
+            };
 
             window.open_dialog(cx, move |dialog, _, _| {
                 // 外层构建闭包是 Fn（每次渲染都会调用），先克隆一份再交给内层
@@ -1717,6 +1785,8 @@ impl BatchPrintApp {
                 let (paper_w, paper_h) = (paper.w_mm, paper.h_mm);
                 let img_src = img_src.clone();
                 let kept = kept.clone();
+                let preview_pdf = preview_pdf.clone();
+                let pages_shown = pages_shown.clone();
                 dialog
                     .title("打印预览")
                     .max_w(px(560.))
@@ -1741,7 +1811,7 @@ impl BatchPrintApp {
                             .gap_1()
                             .child(info("类型", kind_label.to_string()))
                             .child(
-                                info("页数", pages.map(|p| format!("{p} 页")).unwrap_or("未知".into())),
+                                info("页数", pages_shown.map(|p| format!("{p} 页")).unwrap_or("未知".into())),
                             )
                             .child(info("页面范围", range_label.clone()))
                             .child(info("份数", format!("×{copies}")))
@@ -1813,58 +1883,86 @@ impl BatchPrintApp {
                                 );
                             }
                             FileKind::Pdf => {
-                                // 页格图示：高亮=将打印，灰=跳过
-                                if let Some(total) = pages {
-                                    let kept_set: Option<HashSet<u32>> =
-                                        kept.as_ref().map(|v| v.iter().copied().collect());
-                                    let show = total.min(120);
-                                    let mut grid = div().w_full().flex().flex_wrap().gap_1();
-                                    for p in 1..=show {
-                                        let printed = kept_set
-                                            .as_ref()
-                                            .map(|s| s.contains(&(p - 1)))
-                                            .unwrap_or(true);
-                                        let mut tile = div()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Label::new(p.to_string()).text_xs(),
+                                // 真实页面预览：后台 WinRT 渲染首屏页，未完成时显示占位
+                                match &preview_pdf {
+                                    Some(p) if p.idx == idx => match &p.image {
+                                        Some(img_arc) => {
+                                            let (iw, ih) = (p.disp_w.max(1.0), p.disp_h.max(1.0));
+                                            const PW: f32 = 420.0;
+                                            let ph = (PW * ih / iw).round().clamp(100.0, 640.0);
+                                            items.push(
+                                                div()
+                                                    .w(px(PW))
+                                                    .h(px(ph))
+                                                    .bg(white())
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .shadow_md()
+                                                    .p(px(8.))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        img(img_arc.clone())
+                                                            .w(px((PW - 16.).max(1.)))
+                                                            .h(px((ph - 16.).max(1.)))
+                                                            .into_any_element(),
+                                                    )
+                                                    .into_any_element(),
                                             );
-                                        tile = if printed {
-                                            tile
-                                                .bg(theme::hsl(ACCENT))
-                                                .border_color(theme::hsl(ACCENT))
-                                                .text_color(white())
-                                        } else {
-                                            tile
-                                                .border_color(border)
+                                            items.push(
+                                                Label::new(format!(
+                                                    "真实页面渲染 · 共 {} 页 · 预览为{}",
+                                                    p.page_count,
+                                                    if kept.is_some() {
+                                                        "页面范围首屏页"
+                                                    } else {
+                                                        "第 1 页"
+                                                    }
+                                                ))
                                                 .text_color(muted)
-                                        };
-                                        grid = grid.child(tile);
+                                                .text_xs()
+                                                .into_any_element(),
+                                            );
+                                        }
+                                        None => {
+                                            items.push(
+                                                div()
+                                                    .w_full()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .p_3()
+                                                    .child(
+                                                        Label::new(
+                                                            if let Some(e) = &p.error {
+                                                                format!("PDF 预览渲染失败：{e}")
+                                                            } else {
+                                                                "PDF 页面渲染中…".to_string()
+                                                            },
+                                                        )
+                                                        .text_color(muted)
+                                                        .text_sm(),
+                                                    )
+                                                    .into_any_element(),
+                                            );
+                                        }
+                                    },
+                                    _ => {
+                                        items.push(
+                                            div()
+                                                .w_full()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .p_3()
+                                                .child(
+                                                    Label::new("PDF 页面渲染中…")
+                                                        .text_color(muted)
+                                                        .text_sm(),
+                                                )
+                                                .into_any_element(),
+                                        );
                                     }
-                                    items.push(grid.into_any_element());
-                                    items.push(
-                                        Label::new(if kept_set.is_some() {
-                                            format!(
-                                                "深色 = 将打印，浅色 = 跳过{}",
-                                                if total > 120 {
-                                                    format!("（共 {total} 页，仅显示前 120 页）")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            )
-                                        } else {
-                                            format!("共 {total} 页全部打印")
-                                        })
-                                        .text_color(muted)
-                                        .text_xs()
-                                        .into_any_element(),
-                                    );
                                 }
                             }
                             _ => {
