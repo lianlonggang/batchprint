@@ -7,6 +7,7 @@ icon_src_*.svg
 # 便携包产物（体积大，不进仓库）
 /portable/
 batchprint-portable*.zip
+batchprint-portable*.7z
 
 # 系统与开发杂物
 .DS_Store

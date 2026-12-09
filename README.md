@@ -109,18 +109,22 @@
 
 ## 🧳 绿色便携部署（拷到任意电脑，不装任何东西）
 
-放出 `batchprint-portable.zip`（exe + 便携 LibreOffice），解压后：
+放出 `batchprint-portable-lite.7z`（**106MB 压缩 / 492MB 解压**：exe + 精简 LibreOffice，保留 Writer/Calc/Impress 转换 + 中文字体，已删除帮助、多语言包、UI 图标、Python、Java 等非必需组件），解压后：
 
 ```
 portable/
 ├─ batchprint.exe          ← 双击运行
-└─ LibreOffice/            ← 便携 LibreOffice（自动被检测，无需安装）
+└─ LibreOffice/            ← 精简 LibreOffice（自动被检测，无需安装）
    └─ program/soffice.exe
 ```
 
 程序检测顺序：**exe 同目录 `LibreOffice/` → 系统安装的 LibreOffice → PATH**。只要 `LibreOffice` 文件夹和 exe 放在一起，拷到任何 Windows 10/11 电脑都能直接打印 Office 文档，全程不碰 WPS。
 
+> 解压：Windows 11 资源管理器原生支持 7z；Windows 10 需装 [7-Zip](https://www.7-zip.org/) 或用 WinRAR。
+
 排障：`set BATCHPRINT_DIAG=1` 后运行 exe，`%TEMP%\batchprint_diag.txt` 会写明当前 exe 路径和检测到的 soffice 路径（`NOT FOUND` 说明便携目录结构不对）。
+
+> 只打印 PDF/图片的电脑完全不需要这个包——单 exe（12MB）零依赖即可。
 
 ## 📥 下载使用
 
