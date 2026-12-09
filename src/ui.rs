@@ -1775,6 +1775,11 @@ impl BatchPrintApp {
                 (Some(p), _) if kind == FileKind::Pdf && p.page_count > 0 => Some(p.page_count),
                 _ => pages,
             };
+            // Office 文档（docx/xlsx/pptx）：同步提取文本内容预览（zip 解压 + XML，耗时毫秒级）
+            let office_preview = match kind {
+                FileKind::Word | FileKind::Excel | FileKind::Ppt => crate::office::extract(&f.path),
+                _ => None,
+            };
 
             window.open_dialog(cx, move |dialog, _, _| {
                 // 外层构建闭包是 Fn（每次渲染都会调用），先克隆一份再交给内层
@@ -1787,6 +1792,7 @@ impl BatchPrintApp {
                 let kept = kept.clone();
                 let preview_pdf = preview_pdf.clone();
                 let pages_shown = pages_shown.clone();
+                let office_preview = office_preview.clone();
                 dialog
                     .title("打印预览")
                     .max_w(px(560.))
@@ -1966,22 +1972,81 @@ impl BatchPrintApp {
                                 }
                             }
                             _ => {
-                                items.push(
-                                    div()
-                                        .w_full()
-                                        .rounded_sm()
-                                        .border_1()
-                                        .border_color(border)
-                                        .p_3()
-                                        .child(
-                                            Label::new(
-                                                "该类型由系统关联程序打印（如 WPS / Office），无法预览页面内容。请确保双击该文件能正常打开。",
-                                            )
+                                // Office 文档：显示提取的文本内容预览；其他类型保持提示
+                                match &office_preview {
+                                    Some(p) => {
+                                        // 附加信息行
+                                        let mut extra = String::new();
+                                        if p.images > 0 {
+                                            extra.push_str(&format!(" · 图片 {} 张", p.images));
+                                        }
+                                        if p.slides > 0 {
+                                            extra.push_str(&format!(" · 幻灯片 {} 张", p.slides));
+                                        }
+                                        if p.sheets > 0 {
+                                            extra.push_str(&format!(" · 工作表 {} 个", p.sheets));
+                                        }
+                                        items.push(
+                                            Label::new(format!(
+                                                "{} 文本内容预览（内置解析，无需 WPS）{}{}",
+                                                p.kind,
+                                                if extra.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    extra
+                                                },
+                                                if p.truncated {
+                                                    " · 内容过长已截断".to_string()
+                                                } else {
+                                                    String::new()
+                                                }
+                                            ))
                                             .text_color(muted)
-                                            .text_sm(),
-                                        )
-                                        .into_any_element(),
-                                );
+                                            .text_xs()
+                                            .into_any_element(),
+                                        );
+                                        items.push(
+                                            div()
+                                                .id("office-text-preview")
+                                                .w_full()
+                                                .max_h(px(340.))
+                                                .overflow_y_scroll()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(cx.theme().background)
+                                                .p_3()
+                                                .child(
+                                                    Label::new(if p.text.trim().is_empty() {
+                                                        "未提取到文本内容（可能是纯图片文档）"
+                                                            .to_string()
+                                                    } else {
+                                                        p.text.clone()
+                                                    })
+                                                    .text_sm(),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    None => {
+                                        items.push(
+                                            div()
+                                                .w_full()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .p_3()
+                                                .child(
+                                                    Label::new(
+                                                        "该类型由系统关联程序打印（如 WPS / Office），无法预览页面内容。请确保双击该文件能正常打开。",
+                                                    )
+                                                    .text_color(muted)
+                                                    .text_sm(),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                    }
+                                }
                             }
                         }
 
