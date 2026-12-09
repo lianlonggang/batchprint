@@ -38,6 +38,104 @@ pub fn extract(path: &Path) -> Option<OfficePreview> {
     }
 }
 
+/// 查找 LibreOffice 的 soffice 可执行文件（标准安装路径 + PATH）。
+pub fn find_soffice() -> Option<std::path::PathBuf> {
+    let candidates = [
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        r"C:\Program Files\LibreOffice\program\soffice.com",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.com",
+    ];
+    for c in candidates {
+        let p = std::path::PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join("soffice.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 等待子进程完成，超过 secs 秒则终止并报超时。
+fn wait_with_timeout(child: &mut std::process::Child, secs: u64) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| format!("等待转换进程失败: {e}"))?
+        {
+            return Ok(st);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("LibreOffice 转换超时".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// 用 LibreOffice headless 把文档转换为 PDF，返回输出 PDF 路径。
+/// 使用独立 user profile（-env:UserInstallation），避免与正在运行的 LibreOffice 实例冲突。
+pub fn convert_to_pdf(src: &Path, out_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let soffice = find_soffice()
+        .ok_or_else(|| "未找到 LibreOffice（soffice.exe）。安装 LibreOffice 后 Office 文档即可直接打印，无需 WPS".to_string())?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("创建转换目录失败: {e}"))?;
+    let profile = out_dir.join("lo_profile");
+    std::fs::create_dir_all(&profile).map_err(|e| format!("创建 LibreOffice 配置目录失败: {e}"))?;
+
+    let outdir_str = out_dir.to_string_lossy().replace('\\', "/");
+    let profile_arg = format!("-env:UserInstallation=file:///{outdir_str}/lo_profile");
+    let outdir_arg = out_dir.to_string_lossy();
+    let outdir_arg: &str = outdir_arg.as_ref();
+
+    let mut child = std::process::Command::new(&soffice)
+        .arg("--headless")
+        .arg("--norestore")
+        .arg("--nolockcheck")
+        .arg(profile_arg)
+        .arg("--convert-to")
+        .arg("pdf")
+        .arg("--outdir")
+        .arg(outdir_arg)
+        .arg(src)
+        .spawn()
+        .map_err(|e| format!("启动 LibreOffice 失败: {e}"))?;
+
+    let status = wait_with_timeout(&mut child, 120)?;
+    if !status.success() {
+        return Err(format!("LibreOffice 转换失败 (exit code {status})"));
+    }
+    let out_name = src
+        .file_stem()
+        .ok_or_else(|| "文件名无效".to_string())?
+        .to_string_lossy();
+    let out = out_dir.join(format!("{out_name}.pdf"));
+    if !out.is_file() {
+        return Err("LibreOffice 未生成 PDF 输出".into());
+    }
+    Ok(out)
+}
+
+/// 预览 Office 文档：LibreOffice 转 PDF 后渲染首页 PNG（返回 总页数, 宽, 高, PNG 字节）。
+/// 必须在工作线程调用。转换产物在临时目录，用完自动清理。
+pub fn preview_office_png(
+    src: &Path,
+    max_w: u32,
+) -> Result<(u32, u32, u32, Vec<u8>), String> {
+    let tmp = std::env::temp_dir().join(format!("batchprint-lo-{}", std::process::id()));
+    let pdf = convert_to_pdf(src, &tmp)?;
+    let r = crate::pdfprint::render_page_png(&pdf, 0, max_w);
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
 fn read_zip_entries(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;

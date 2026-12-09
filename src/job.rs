@@ -74,8 +74,109 @@ fn print_one(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sen
         print_pdf(spec, printer, cancel, tx);
         return;
     }
+    // Office 等文档：有 LibreOffice 则转换 PDF 后内置直打（彻底不碰 WPS）；
+    // 没有则回退系统关联程序（printto）
+    if crate::office::find_soffice().is_some() {
+        print_office_via_lo(spec, printer, cancel, tx);
+        return;
+    }
     // 其余类型（Word/Excel/PPT/OFD/TXT 等）：依赖系统关联程序 printto
     print_associated(spec, printer, cancel, tx);
+}
+
+/// Office 等文档：LibreOffice headless 转 PDF → 内置 WinRT 渲染直打（无需 WPS）。
+/// 转换产物在临时目录，结束后清理。
+fn print_office_via_lo(spec: &PrintSpec, printer: &str, cancel: &Arc<AtomicBool>, tx: &Sender<UiMsg>) {
+    if cancel.load(Ordering::Relaxed) {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Cancelled,
+            note: String::new(),
+        })
+        .ok();
+        return;
+    }
+    let copies = spec.copies.max(1);
+    tx.send(UiMsg::Status {
+        idx: spec.idx,
+        status: Status::Printing,
+        note: "LibreOffice 转换中…".to_string(),
+    })
+    .ok();
+    let tmp = std::env::temp_dir().join(format!("batchprint-lo-{}", std::process::id()));
+    let result = crate::office::convert_to_pdf(&spec.path, &tmp);
+    let mut ok = true;
+    match result {
+        Ok(pdf) => {
+            tx.send(UiMsg::Status {
+                idx: spec.idx,
+                status: Status::Printing,
+                note: format!("转换完成，内置渲染直打中，共 {copies} 份…"),
+            })
+            .ok();
+            match pdfprint::print_pdf_to(&pdf, printer, &spec.doc_name, None, copies) {
+                Ok(()) => {
+                    tx.send(UiMsg::Status {
+                        idx: spec.idx,
+                        status: Status::Submitted,
+                        note: format!("共 {copies} 份已提交"),
+                    })
+                    .ok();
+                    match wait_job(printer, &spec.doc_name, cancel, 25) {
+                        WaitResult::Done => {
+                            let _ = tx.send(UiMsg::Status {
+                                idx: spec.idx,
+                                status: Status::Submitted,
+                                note: "打印完成".to_string(),
+                            });
+                        }
+                        WaitResult::Timeout => {
+                            let _ = tx.send(UiMsg::Status {
+                                idx: spec.idx,
+                                status: Status::Submitted,
+                                note: "已提交（未捕获到队列任务，按已送达处理）".to_string(),
+                            });
+                        }
+                        WaitResult::Cancelled => {
+                            let _ = tx.send(UiMsg::Status {
+                                idx: spec.idx,
+                                status: Status::Cancelled,
+                                note: String::new(),
+                            });
+                            ok = false;
+                        }
+                    };
+                }
+                Err(e) => {
+                    tx.send(UiMsg::Status {
+                        idx: spec.idx,
+                        status: Status::Failed(e),
+                        note: String::new(),
+                    })
+                    .ok();
+                    ok = false;
+                }
+            }
+        }
+        Err(e) => {
+            tx.send(UiMsg::Status {
+                idx: spec.idx,
+                status: Status::Failed(e),
+                note: String::new(),
+            })
+            .ok();
+            ok = false;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if ok {
+        tx.send(UiMsg::Status {
+            idx: spec.idx,
+            status: Status::Done,
+            note: String::new(),
+        })
+        .ok();
+    }
 }
 
 /// 非图片非 PDF 文档：系统关联程序（WPS/Office 等）printto 提交。

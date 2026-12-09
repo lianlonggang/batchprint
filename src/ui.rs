@@ -1766,6 +1766,9 @@ impl BatchPrintApp {
             let how_label = match kind {
                 FileKind::Image => "内置 GDI 直打（无需关联程序）",
                 FileKind::Pdf => "内置渲染直打（无需 WPS/Office）",
+                _ if crate::office::find_soffice().is_some() => {
+                    "LibreOffice 转换后内置直打（无需 WPS）"
+                }
                 _ => "系统关联程序（printto）",
             };
             // PDF 渲染结果（首次打开时可能尚未完成，闭包每帧重建会自动更新）
@@ -1775,11 +1778,53 @@ impl BatchPrintApp {
                 (Some(p), _) if kind == FileKind::Pdf && p.page_count > 0 => Some(p.page_count),
                 _ => pages,
             };
-            // Office 文档（docx/xlsx/pptx）：同步提取文本内容预览（zip 解压 + XML，耗时毫秒级）
-            let office_preview = match kind {
-                FileKind::Word | FileKind::Excel | FileKind::Ppt => crate::office::extract(&f.path),
-                _ => None,
+            // Office 文档：有 LibreOffice → 后台转换 PDF 后真实渲染预览；
+            // 没有 → 同步提取文本内容（zip 解压 + XML，耗时毫秒级）
+            let has_lo = crate::office::find_soffice().is_some();
+            let is_office = matches!(kind, FileKind::Word | FileKind::Excel | FileKind::Ppt);
+            let office_preview = if is_office && !has_lo {
+                crate::office::extract(&f.path)
+            } else {
+                None
             };
+            if is_office && has_lo {
+                let path = f.path.clone();
+                let img_id = preview::image_id(&path) ^ 0x6f66_6669_6365_0001;
+                let office_path = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { crate::office::preview_office_png(&office_path, 700) })
+                        .await;
+                    this.update(cx, |a, cx| {
+                        a.preview_pdf = Some(match result {
+                            Ok((total, w, h, bytes)) => PreviewPdf {
+                                idx,
+                                page_count: total,
+                                image: Some(Arc::new(Image {
+                                    format: gpui_kit::ImageFormat::Png,
+                                    bytes,
+                                    id: img_id,
+                                })),
+                                disp_w: w as f32,
+                                disp_h: h as f32,
+                                error: None,
+                            },
+                            Err(e) => PreviewPdf {
+                                idx,
+                                page_count: 0,
+                                image: None,
+                                disp_w: 0.0,
+                                disp_h: 0.0,
+                                error: Some(e),
+                            },
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
 
             window.open_dialog(cx, move |dialog, _, _| {
                 // 外层构建闭包是 Fn（每次渲染都会调用），先克隆一份再交给内层
@@ -1972,9 +2017,75 @@ impl BatchPrintApp {
                                 }
                             }
                             _ => {
-                                // Office 文档：显示提取的文本内容预览；其他类型保持提示
-                                match &office_preview {
-                                    Some(p) => {
+                                // LibreOffice 转换后的真实页面预览（无 LibreOffice 时 office_preview 走文本提取）
+                                let mut page_shown = false;
+                                if let Some(p) = &preview_pdf {
+                                    if p.idx == idx {
+                                        match &p.image {
+                                            Some(img_arc) => {
+                                                let (iw, ih) = (p.disp_w.max(1.0), p.disp_h.max(1.0));
+                                                const PW: f32 = 420.0;
+                                                let ph = (PW * ih / iw).round().clamp(100.0, 640.0);
+                                                items.push(
+                                                    div()
+                                                        .w(px(PW))
+                                                        .h(px(ph))
+                                                        .bg(white())
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .shadow_md()
+                                                        .p(px(8.))
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            img(img_arc.clone())
+                                                                .w(px((PW - 16.).max(1.)))
+                                                                .h(px((ph - 16.).max(1.)))
+                                                                .into_any_element(),
+                                                        )
+                                                        .into_any_element(),
+                                                );
+                                                items.push(
+                                                    Label::new(format!(
+                                                        "真实页面渲染（LibreOffice 转换后预览）· 共 {} 页",
+                                                        p.page_count
+                                                    ))
+                                                    .text_color(muted)
+                                                    .text_xs()
+                                                    .into_any_element(),
+                                                );
+                                                page_shown = true;
+                                            }
+                                            None => {
+                                                items.push(
+                                                    div()
+                                                        .w_full()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .p_3()
+                                                        .child(
+                                                            Label::new(
+                                                                if let Some(e) = &p.error {
+                                                                    format!("预览渲染失败：{e}")
+                                                                } else {
+                                                                    "LibreOffice 转换渲染中…".to_string()
+                                                                },
+                                                            )
+                                                            .text_color(muted)
+                                                            .text_sm(),
+                                                        )
+                                                        .into_any_element(),
+                                                );
+                                                page_shown = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !page_shown {
+                                    // 文本内容预览（无 LibreOffice 时）或其他类型提示
+                                    match &office_preview {
+                                        Some(p) => {
                                         // 附加信息行
                                         let mut extra = String::new();
                                         if p.images > 0 {
@@ -2046,6 +2157,7 @@ impl BatchPrintApp {
                                                 .into_any_element(),
                                         );
                                     }
+                                }
                                 }
                             }
                         }

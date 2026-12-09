@@ -100,7 +100,12 @@
 - **页面范围**：只渲染需要打印的页（如 `1-3,5`），不再生成临时文件
 - **多份合并**：份数 N = 同一打印任务的 N 页，队列里只出现一个任务
 
-**文档类（Word/Excel/PPT/OFD/TXT）：系统关联程序** —— 这些格式没有系统级内置渲染引擎，必须依赖已安装的 WPS / Microsoft Office 等程序按「文件关联」打印；PDF 与图片已内置，无需任何关联程序。
+**文档类（Word/Excel/PPT/OFD/TXT）** —— 取决于 LibreOffice 是否安装：
+
+- 已安装 [LibreOffice](https://www.libreoffice.org/)（免费开源）：**headless 转换为 PDF 后走内置渲染直打**，彻底不碰 WPS；预览同样显示转换后的真实页面
+- 未安装 LibreOffice：走系统关联程序（WPS / Office）按「文件关联」打印；预览退化为内置文本提取（docx/xlsx/pptx）
+
+> 安装 LibreOffice 即可让 Office 文档完全脱离 WPS：`winget install TheDocumentFoundation.LibreOffice`
 
 ## 📥 下载使用
 
@@ -108,6 +113,7 @@
 2. 双击运行 —— 无需安装、无需管理员权限、无任何依赖
 
 > 系统要求：Windows 10 / 11（x64）。杀毒软件首次拦截请选择「允许」（未签名开源程序常见提示）。
+> 可选：安装 LibreOffice 后 Office 文档也能直接打印（PDF/图片开箱即用，永远不依赖任何外部程序）。
 
 ## 🚀 使用步骤
 
