@@ -38,8 +38,27 @@ pub fn extract(path: &Path) -> Option<OfficePreview> {
     }
 }
 
-/// 查找 LibreOffice 的 soffice 可执行文件（标准安装路径 + PATH）。
+/// 查找 LibreOffice 的 soffice 可执行文件。
+/// 优先级：exe 同目录（绿色便携部署）→ 系统标准安装路径 → PATH。
 pub fn find_soffice() -> Option<std::path::PathBuf> {
+    // 1. exe 同目录便携部署：解压即用，不依赖系统安装
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in [
+                "LibreOffice/program/soffice.exe",
+                "LibreOfficePortable/App/libreoffice/program/soffice.exe",
+                "libreoffice/program/soffice.exe",
+                "program/soffice.exe",
+                "soffice.exe",
+            ] {
+                let p = dir.join(rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    // 2. 系统安装路径
     let candidates = [
         r"C:\Program Files\LibreOffice\program\soffice.exe",
         r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
@@ -52,6 +71,7 @@ pub fn find_soffice() -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
+    // 3. PATH
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let p = dir.join("soffice.exe");

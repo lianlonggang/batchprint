@@ -32,6 +32,25 @@ fn load_app_icon() -> Option<image::RgbaImage> {
 }
 
 fn main() {
+    // 诊断：BATCHPRINT_DIAG=1 → 写 batchprint_diag.txt（exe 路径 + LibreOffice 检测结果）后退出
+    if std::env::var("BATCHPRINT_DIAG").is_ok() {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("<error {e}>"));
+        let soffice = match crate::office::find_soffice() {
+            Some(p) => p.display().to_string(),
+            None => "NOT FOUND（Office 文档将走系统关联程序/WPS）".to_string(),
+        };
+        let report = format!(
+            "version: {}\nexe: {}\nsoffice: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            exe,
+            soffice
+        );
+        let path = std::env::temp_dir().join("batchprint_diag.txt");
+        let _ = std::fs::write(&path, &report);
+        std::process::exit(0);
+    }
     let icon = load_app_icon();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
